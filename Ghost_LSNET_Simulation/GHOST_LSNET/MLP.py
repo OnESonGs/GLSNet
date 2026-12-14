@@ -1,285 +1,126 @@
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.autograd import Function
-from torch.utils.data import DataLoader
+import argparse
+import sys
+import time
+from pathlib import Path
 
 import torch
-import numpy as np
-import time
-import logging
-from pathlib import Path
 from torch.optim import Adam
+from torch.utils.data import DataLoader
 
-#######################NEURAL NETWORK###############################
-class Baseline_MLP(nn.Module):
-    def __init__(self):
-        super(Baseline_MLP, self).__init__()
-        self.name = 'Baseline_MLP'
-        self.fc1 = nn.Linear(20, 16)
-        self.relu = nn.ReLU()
-        self.fc3 = nn.Linear(16, 10)
+MODULE_DIR = Path(__file__).resolve().parent
+SIM_DIR = MODULE_DIR.parent
+if str(SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(SIM_DIR))
 
-    def forward(self, x):
-        x = self.fc1(x)
-        x = self.relu(x)
-        y = self.fc3(x)
-        return y
-
-# LOSS FUNCTION
-def my_loss(y_p, y_true):
-    return torch.max(torch.abs(y_p - y_true), dim=-1)[0].mean()
-
-class CustomDataset(torch.utils.data.Dataset):
-    def __init__(self, x, y):
-        self.x = x # noisy data
-        self.y = y # perfect data
-
-    def __len__(self):
-        return len(self.x)
-
-    def __getitem__(self, idx):
-        return self.x[idx], self.x[idx] - self.y[idx] # noise learning
+from common import (  # noqa: E402
+    Baseline_MLP,
+    CustomDataset,
+    get_evm_func_for_mid,
+    load_channel_data,
+    my_loss,
+    set_seed,
+    setup_logger,
+)
 
 
-'''
-input: snr value, file index, file number, list of channel name, interpolate mode
-output: 2x80 or 4x80 interpolated DC sub carriers (datasize=1000*8*file_num*len(channel_list), 1, 1001) 
-'''
-def load_channel_data(folder_name, db_value, file_index, file_num, channel_list, interpolate_mode):
-    '''
-    algorithm of 2x80 or 4x80 interpolated DC sub carriers
-    '''
-    from scipy.io import loadmat
-    import scipy.interpolate as si
-    # interpolate DC sub carriers
-    def my_interpolate(x, y, x_new):
-        f = si.interp1d(x, y, kind='linear', fill_value=(y[0], y[-1]), bounds_error=False)
-        y_new = f(x_new)
-        return y_new
-
-    def xxx(idx4x, idx2x, t_idx4x, channel):
-        tchannel = np.zeros((channel.shape[0], 1001))
-        for ii in range(0, channel.shape[0]):
-            yt = channel[ii, :]
-            yt = yt.reshape(996)
-            yt2 = my_interpolate(idx4x, yt, idx2x)
-            yt3 = my_interpolate(idx2x, yt2, t_idx4x)
-            tchannel[ii, :] = yt3.reshape(1, 1001)
-        return tchannel
-
-    def yyy(idx4x, t_idx4x, channel):
-        tchannel = np.zeros((channel.shape[0], 1001))
-        for ii in range(0, channel.shape[0]):
-            yt = channel[ii, :]
-            yt = yt.reshape(996)
-            yt2 = my_interpolate(idx4x, yt, t_idx4x)
-            tchannel[ii, :] = yt2.reshape(1, 1001)
-        return tchannel
-
-    dict_perfect_channel = {}
-    dict_noisy_channel = {}
-
-    data_len = len(channel_list) * 8000 * file_num # the number if single file is 8000
-
-    if file_num == 1:
-        ''' single file '''
-        for item in channel_list:
-            t_perfect_channel = loadmat(f'{folder_name}dataset/{item}/perfectChannel{item}{db_value}dB_{file_index}.mat')['perfectChannel']
-            dict_perfect_channel[item] = np.array(t_perfect_channel)
-
-            t_noisy_channel = loadmat(f'{folder_name}dataset/{item}/noisyChannel{item}{db_value}dB_{file_index}.mat')['noisyChannel']
-            dict_noisy_channel[item] = np.array(t_noisy_channel)
-
-        final_noisy_channel = np.vstack([dict_noisy_channel[item] for item in channel_list])
-        final_perfect_channel = np.vstack([dict_perfect_channel[item] for item in channel_list])
-
-    else:
-        file_index_list = [index for index in range(file_index, file_index+file_num)]
-        # print("file_index_list", file_index_list)
-        all_noisy_channels = []
-        all_perfect_channels = []
-
-        ''' file list '''
-        for index in file_index_list:
-            for item in channel_list:
-                t_perfect_channel = loadmat(f'{folder_name}dataset/{item}/perfectChannel{item}{db_value}dB_{index}.mat')[
-                    'perfectChannel']
-                dict_perfect_channel[item] = np.array(t_perfect_channel)
-
-                t_noisy_channel = loadmat(f'{folder_name}dataset/{item}/noisyChannel{item}{db_value}dB_{index}.mat')[
-                    'noisyChannel']
-                dict_noisy_channel[item] = np.array(t_noisy_channel)
-
-            noisy_channel = np.vstack([dict_noisy_channel[item] for item in channel_list])
-            perfect_channel = np.vstack([dict_perfect_channel[item] for item in channel_list])
-
-            all_noisy_channels.append(noisy_channel)
-            all_perfect_channels.append(perfect_channel)
-
-        final_noisy_channel = np.vstack(all_noisy_channels)
-        final_perfect_channel = np.vstack(all_perfect_channels)
-
-    scidx4x = np.hstack((range(-500, -2, 1), range(3, 501, 1)))
-    scidx2x = np.hstack((range(-500, -2, 2), range(4, 501, 2)))
-    target_scidx4x = range(-500, 501, 1)
-
-    p_noisy_channel, p_perfect_channel = None, None
-    if '4x80' == interpolate_mode:
-        p_perfect_channel = yyy(scidx4x, target_scidx4x, final_perfect_channel)  # interpolate DC sub carriers
-        p_noisy_channel = yyy(scidx4x, target_scidx4x, final_noisy_channel)  # interpolate DC sub carriers
-
-    if '2x80' == interpolate_mode:
-        p_perfect_channel = yyy(scidx4x, target_scidx4x, final_perfect_channel)  # interpolate DC sub carriers
-        p_noisy_channel = xxx(scidx4x, scidx2x, target_scidx4x, final_noisy_channel)  # interpolate DC sub carriers
-
-    return p_noisy_channel.reshape(data_len, 1, 1001), p_perfect_channel.reshape(data_len, 1, 1001)
+def _select_edge_band(x: torch.Tensor, y: torch.Tensor, margin: int) -> CustomDataset:
+    if margin < 0:
+        return CustomDataset(x[:, :, margin * 2 :], y[:, :, margin * 2 :])
+    return CustomDataset(x[:, :, : margin * 2], y[:, :, : margin * 2])
 
 
-'''
-input: indices, prediction, x, y
-output: SINR
-'''
-def get_evm_func_for_mid(indices, prediction, x, y):
-    loss = x - y
-    mse0 = np.zeros(int(x.shape[0] / 2))
-    mse = np.zeros(int(x.shape[0] / 2))
-    p = np.zeros(int(x.shape[0] / 2))
-    evm0 = np.zeros(int(x.shape[0] / 2))
-    evm = np.zeros(int(x.shape[0] / 2))
-    for ii in range(0, x.shape[0], 2):
-        # indices = scidx4x + 500
-        se0r = (loss[ii, indices, :]) ** 2
-        se0i = (loss[ii + 1, indices, :]) ** 2
-        mse0[int(ii / 2)] = np.sum(se0r) + np.sum(se0i)
-        ser = (prediction[ii, indices, :] - loss[ii, indices, :]) ** 2
-        sei = (prediction[ii + 1, indices, :] - loss[ii + 1, indices, :]) ** 2
-        mse[int(ii / 2)] = np.sum(ser) + np.sum(sei)
-        p[int(ii / 2)] = np.sum((y[ii, indices, :]) ** 2) + np.sum((y[ii + 1, indices, :]) ** 2)
-        evm0[int(ii / 2)] = mse0[int(ii / 2)] / p[int(ii / 2)]
-        evm[int(ii / 2)] = mse[int(ii / 2)] / p[int(ii / 2)]
+def _slice_edge_labels(labels: torch.Tensor, margin: int) -> torch.Tensor:
+    if margin < 0:
+        return labels[:, :, margin:]
+    return labels[:, :, :margin]
 
 
-    eevm0 = - np.mean(10 * np.log10(evm0))
-    eevm = - np.mean(10 * np.log10(evm))
-    print('Original SNR: %.10f dB' % eevm0)
-    print('Post-SNR:     %.10f dB' % eevm)
+def train_mlp(
+    m: int,
+    margin: int,
+    db_value: int,
+    channel_name: str,
+    train_file_num: int = 8,
+    valid_file_num: int = 1,
+    test_file_num: int = 1,
+    epoch: int = 2000,
+    folder_name: str = None,
+):
+    """
+    Train and/or evaluate the edge-band Baseline_MLP denoiser.
 
-    return eevm - eevm0
-
-
-def setup_logger(name, log_file, level=logging.INFO):
-    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-
-    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-
-    file_handler = logging.FileHandler(log_file, encoding='utf-8')
-    file_handler.setFormatter(formatter)
-
-    stream_handler = logging.StreamHandler()
-    stream_handler.setFormatter(formatter)
-
-    logger = logging.getLogger(name)
-    logger.setLevel(level)
-
-    if not logger.handlers:
-        logger.addHandler(file_handler)
-        logger.addHandler(stream_handler)
-
-    return logger
-
-
-
-'''
-TRAINING FUNCTION
-INPUT: m - index of RUNNING MODE, margin - number of EDGE BAND, db_value - value of SNR, channel_name - name of STANDARD CHANNEL
-'''
-def train_mlp(m, margin, db_value, channel_name):
+    Args:
+        m: Running mode index (0: 'train', 1: 'prediction').
+        margin: Signed edge-band width (+10 for leading 10 subcarriers, -10 for trailing 10).
+        db_value: Channel SNR in dB (0, 10, 20, 30, 40).
+        channel_name: WLAN standard channel model ('ChB' or 'ChD').
+    """
     if margin == 0:
-        print('Error! margin is 0')
-        return
+        raise ValueError("margin must be non-zero for edge-band Baseline_MLP (+10 or -10).")
 
-    mode_list = ['train', 'prediction']
+    mode_list = ["train", "prediction"]
     mode = mode_list[m]
     seed = 777777
 
-    train_file_num = 8
-    valid_file_num = 1
-    test_file_num = 1
-    file_num = train_file_num + valid_file_num + test_file_num  # data size
+    file_num = train_file_num + valid_file_num + test_file_num
     batch_size = 64
-    epoch = 2000
     lr = 0.001
+    setting = "4x80"
 
-    setting = '4x80'
-    folder_name = '../'
-
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
+    set_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     model = Baseline_MLP()
     model_name = model.name
 
-    log_file = f"./logs/{model_name}_{db_value}_training.log"
-    logger = setup_logger(model_name, log_file)
+    log_file = (
+        MODULE_DIR / "logs" / f"{model_name}_{channel_name}_{db_value}dB_margin{margin}_training.log"
+    )
+    logger = setup_logger(f"{model_name}_{channel_name}_{db_value}_m{margin}", log_file)
 
     logger.info(f"used device is: {device}")
     model = model.to(device)
-    checkpoint_save_path = r"./checkpoint/{}/num{}epoch{}_{}_{}_{}dB_{}_margin{}.weights.pth".format(
-        channel_name,
-        file_num, epoch, model.name,
-        setting, db_value,
-        channel_name, margin)
 
-    if mode == 'train':
+    checkpoint_save_path = (
+        MODULE_DIR
+        / "checkpoint"
+        / channel_name
+        / f"num{file_num}epoch{epoch}_{model.name}_{setting}_{db_value}dB_{channel_name}_margin{margin}.weights.pth"
+    )
+    checkpoint_save_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if mode == "train":
         optimizer = Adam(model.parameters(), lr=lr)
-        best_valid_loss = float('inf')
+        best_valid_loss = float("inf")
 
         x1, y1 = load_channel_data(folder_name, db_value, 1, train_file_num, [channel_name], setting)
-        next_x_train = torch.from_numpy(x1).float()
-        next_y_train = torch.from_numpy(y1).float()
-
-        if margin < 0:
-            next_train_dataset = CustomDataset(next_x_train[:, :, margin * 2:], next_y_train[:, :, margin * 2:])
-        else:
-            next_train_dataset = CustomDataset(next_x_train[:, :, :margin * 2], next_y_train[:, :, :margin * 2])
-
-        train_loader = DataLoader(next_train_dataset, batch_size=batch_size, shuffle=True, num_workers=0)
+        train_dataset = _select_edge_band(
+            torch.from_numpy(x1).float(), torch.from_numpy(y1).float(), margin
+        )
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0)
 
         if valid_file_num == 0:
             x2, y2 = load_channel_data(folder_name, db_value, 1, 1, [channel_name], setting)
         else:
-            x2, y2 = load_channel_data(folder_name, db_value, 1 + train_file_num, valid_file_num, [channel_name],
-                                       setting)
+            x2, y2 = load_channel_data(
+                folder_name, db_value, 1 + train_file_num, valid_file_num, [channel_name], setting
+            )
+        valid_dataset = _select_edge_band(
+            torch.from_numpy(x2).float(), torch.from_numpy(y2).float(), margin
+        )
+        valid_loader = DataLoader(valid_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
 
-        next_x_valid = torch.from_numpy(x2).float()
-        next_y_valid = torch.from_numpy(y2).float()
-
-        if margin < 0:
-            next_valid_dataset = CustomDataset(next_x_valid[:, :, margin * 2:], next_y_valid[:, :, margin * 2:])
-        else:
-            next_valid_dataset = CustomDataset(next_x_valid[:, :, :margin * 2], next_y_valid[:, :, :margin * 2])
-        valid_loader = DataLoader(next_valid_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
-
-        ######################TRAINING###########################
         for loop in range(epoch):
             model.train()
-            train_loss_item = 0
+            train_loss_item = 0.0
+            start_time = time.time()
 
-            start_time = time.time()  # start time
             for inputs, labels in train_loader:
                 inputs = inputs.to(device)
-                labels = labels.to(device)
+                labels = _slice_edge_labels(labels.to(device), margin)
 
                 optimizer.zero_grad()
                 outputs = model(inputs)
-                if margin < 0:
-                    labels = labels[:, :, margin:]
-                else:
-                    labels = labels[:, :, :margin]
 
                 loss = my_loss(outputs, labels)
                 loss.backward()
@@ -287,61 +128,108 @@ def train_mlp(m, margin, db_value, channel_name):
                 train_loss_item += loss.item()
 
             epoch_loss = train_loss_item / len(train_loader)
-            end_time = time.time()  # end time
             logger.info(
-                f"EPOCH: {loop}/{epoch}-Train Loss: {epoch_loss:.6f}   used time/epoch： {end_time - start_time:.2f}s")
+                f"EPOCH: {loop}/{epoch}-Train Loss: {epoch_loss:.6f}   "
+                f"used time/epoch: {time.time() - start_time:.2f}s"
+            )
 
-            start_time = time.time()  # start time
-
+            start_time = time.time()
             model.eval()
-            valid_loss = 0
+            valid_loss = 0.0
             with torch.no_grad():
                 for inputs, labels in valid_loader:
                     inputs = inputs.to(device)
-                    labels = labels.to(device)
+                    labels = _slice_edge_labels(labels.to(device), margin)
 
                     outputs = model(inputs)
-                    if margin < 0:
-                        labels = labels[:, :, margin:]
-                    else:
-                        labels = labels[:, :, :margin]
-
                     loss = my_loss(outputs, labels)
                     valid_loss += loss.item()
 
-            valid_loss /= (len(valid_loader))
-            end_time = time.time()  # end time
+            valid_loss /= len(valid_loader)
             logger.info(
-                f"EPOCH: {loop}/{epoch}-Valid Loss: {valid_loss:.6f}   used time/epoch： {end_time - start_time:.2f}s ")
+                f"EPOCH: {loop}/{epoch}-Valid Loss: {valid_loss:.6f}   "
+                f"used time/epoch: {time.time() - start_time:.2f}s"
+            )
 
-            if checkpoint_save_path:
-                if valid_loss < best_valid_loss:
-                    best_valid_loss = valid_loss
-                    torch.save(model.state_dict(), checkpoint_save_path)
-                    logger.info(f"Best model saved with validation loss: {best_valid_loss:.6f}")
+            if valid_loss < best_valid_loss:
+                best_valid_loss = valid_loss
+                torch.save(model.state_dict(), checkpoint_save_path)
+                logger.info(f"Best model saved with validation loss: {best_valid_loss:.6f}")
 
+    if mode == "prediction":
+        if valid_file_num == 0 or test_file_num == 0:
+            x, y = load_channel_data(folder_name, db_value, 1, 1, [channel_name], setting)
+        else:
+            x, y = load_channel_data(
+                folder_name,
+                db_value,
+                1 + train_file_num + valid_file_num,
+                test_file_num,
+                [channel_name],
+                setting,
+            )
+        test_dataset = _select_edge_band(
+            torch.from_numpy(x).float().to(device),
+            torch.from_numpy(y).float().to(device),
+            margin,
+        )
+        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
 
+        logger.info(f"Loading best model from {checkpoint_save_path}")
+        model.load_state_dict(torch.load(checkpoint_save_path, weights_only=True, map_location=device))
+        model.eval()
+
+        test_loss = 0.0
+        with torch.no_grad():
+            for inputs, labels in test_loader:
+                labels = _slice_edge_labels(labels, margin)
+                outputs = model(inputs)
+                test_loss += my_loss(outputs, labels).item()
+        test_loss /= len(test_loader)
+        logger.info(f"Edge-band Test Loss (margin={margin}): {test_loss:.6f}")
+        return test_loss
 
 
 if __name__ == "__main__":
-    train_mlp(0, 10, 40, 'ChB')
-    train_mlp(0, -10, 40, 'ChB')
-    train_mlp(0, 10, 30, 'ChB')
-    train_mlp(0, -10, 30, 'ChB')
-    train_mlp(0, 10, 20, 'ChB')
-    train_mlp(0, -10, 20, 'ChB')
-    train_mlp(0, 10, 10, 'ChB')
-    train_mlp(0, -10, 10, 'ChB')
-    train_mlp(0, 10, 0, 'ChB')
-    train_mlp(0, -10, 0, 'ChB')
+    parser = argparse.ArgumentParser(description="Train or evaluate edge-band Baseline_MLP.")
+    parser.add_argument("--mode", type=int, default=0, choices=[0, 1], help="0: train, 1: prediction")
+    parser.add_argument("--margins", nargs="+", type=int, default=[10, -10], help="Edge band margins")
+    parser.add_argument("--channels", nargs="+", default=["ChB", "ChD"], help="Channel models")
+    parser.add_argument("--snrs", nargs="+", type=int, default=[40, 30, 20, 10, 0], help="SNR values in dB")
+    parser.add_argument("--epochs", type=int, default=2000, help="Training epochs (paper default: 2000)")
+    parser.add_argument("--data-dir", type=str, default=None, help="Parent folder containing dataset/")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run single-file quick verification using the bundled 40dB_1.mat dataset",
+    )
+    args = parser.parse_args()
 
-    train_mlp(0, 10, 40, 'ChD')
-    train_mlp(0, -10, 40, 'ChD')
-    train_mlp(0, 10, 30, 'ChD')
-    train_mlp(0, -10, 30, 'ChD')
-    train_mlp(0, 10, 20, 'ChD')
-    train_mlp(0, -10, 20, 'ChD')
-    train_mlp(0, 10, 10, 'ChD')
-    train_mlp(0, -10, 10, 'ChD')
-    train_mlp(0, 10, 0, 'ChD')
-    train_mlp(0, -10, 0, 'ChD')
+    if args.demo:
+        snrs = [40] if args.snrs == [40, 30, 20, 10, 0] else args.snrs
+        for ch_name in args.channels:
+            for snr_db in snrs:
+                for mg in args.margins:
+                    train_mlp(
+                        args.mode,
+                        mg,
+                        snr_db,
+                        ch_name,
+                        train_file_num=1,
+                        valid_file_num=0,
+                        test_file_num=0,
+                        epoch=args.epochs,
+                        folder_name=args.data_dir,
+                    )
+    else:
+        for ch_name in args.channels:
+            for snr_db in args.snrs:
+                for mg in args.margins:
+                    train_mlp(
+                        args.mode,
+                        mg,
+                        snr_db,
+                        ch_name,
+                        epoch=args.epochs,
+                        folder_name=args.data_dir,
+                    )

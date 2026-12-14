@@ -1,0 +1,20 @@
+# Byte-compiled / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE / editor configs
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Training artifacts & generated figures
+Ghost_LSNET_Simulation/*/logs/
+Ghost_LSNET_Simulation/*/checkpoint/
+*.eps

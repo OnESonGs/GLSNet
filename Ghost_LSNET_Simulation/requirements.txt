@@ -1,6 +1,9 @@
-matplotlib==3.7.2
-numpy==1.25.2
-scipy==1.17.1
-thop==0.1.1.post2209072238
-torch==2.4.0+cu118
-tqdm==4.66.1
+# Paper experiments were conducted with PyTorch 2.4.0 + CUDA 11.8.
+# For CUDA 11.8 GPU acceleration, install PyTorch first via:
+#   pip install torch==2.4.0 --index-url https://download.pytorch.org/whl/cu118
+matplotlib>=3.7.2
+numpy>=1.25.2
+scipy>=1.11.0
+thop>=0.1.1.post2209072238
+torch>=2.1.0
+tqdm>=4.66.1
